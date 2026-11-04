@@ -664,6 +664,7 @@ __export(util_exports, {
   required: () => required,
   safeExtend: () => safeExtend,
   shallowClone: () => shallowClone,
+  sizeCaps: () => sizeCaps,
   slugify: () => slugify,
   stringifyPrimitive: () => stringifyPrimitive,
   toZod: () => toZod,
@@ -1182,6 +1183,18 @@ function prefixIssues(path, issues) {
 }
 function unwrapMessage(message) {
   return typeof message === "string" ? message : message?.message;
+}
+function sizeCaps(defChecks) {
+  const caps = [];
+  for (const ch of defChecks ?? []) {
+    const d = ch._zod.def;
+    if (!/_(length|size)$|_equals$/.test(d.check))
+      break;
+    const max = d.maximum ?? d.length ?? d.size;
+    if (max >= 0)
+      caps.push([max, ch]);
+  }
+  return caps;
 }
 function attachSchema(issues, start, inst) {
   var _a3;
@@ -2603,7 +2616,7 @@ ${content.join("\n")}
 var version = {
   major: 4,
   minor: 6,
-  patch: 5
+  patch: 7
 };
 
 // node_modules/zod/v4/core/schemas.js
@@ -3359,6 +3372,31 @@ var $ZodDate = /* @__PURE__ */ $constructor("$ZodDate", (inst, def) => {
     return payload;
   };
 });
+function capSize(inst, size) {
+  const caps = sizeCaps(inst._zod.def.checks);
+  if (!caps.length)
+    return;
+  const cap = Math.min(...caps.map((c) => c[0]));
+  const parse3 = inst._zod.parse;
+  inst._zod.parse = (payload, ctx) => {
+    const n = size(payload.value);
+    if (n > cap && !ctx?.skipChecks && ctx?.direction !== "backward") {
+      for (const [max, ch] of sizeCaps(inst._zod.def.checks)) {
+        if (n > max && ch._zod.def.when(payload)) {
+          const start = payload.issues.length;
+          ch._zod.check(payload);
+          payload.issues[start].continue = false;
+          attachSchema(payload.issues, start, inst);
+          return payload;
+        }
+      }
+    }
+    return parse3(payload, ctx);
+  };
+}
+var arraySize = (input2) => Array.isArray(input2) ? input2.length : -1;
+var mapSize = (input2) => input2 instanceof Map ? input2.size : -1;
+var setSize = (input2) => input2 instanceof Set ? input2.size : -1;
 function handleArrayResult(result, final, index) {
   if (result.issues.length) {
     final.issues.push(...prefixIssues(index, result.issues));
@@ -3402,6 +3440,7 @@ var $ZodArray = /* @__PURE__ */ $constructor("$ZodArray", (inst, def) => {
     }
     return payload;
   };
+  capSize(inst, arraySize);
 });
 function handlePropertyResult(result, final, key, input2, optin, optout) {
   const isPresent = key in input2;
@@ -4358,6 +4397,7 @@ var $ZodMap = /* @__PURE__ */ $constructor("$ZodMap", (inst, def) => {
       return Promise.all(proms).then(() => payload);
     return payload;
   };
+  capSize(inst, mapSize);
 });
 function handleMapResult(keyResult, valueResult, final, key, input2, inst, ctx) {
   if (keyResult.issues.length) {
@@ -4424,6 +4464,7 @@ var $ZodSet = /* @__PURE__ */ $constructor("$ZodSet", (inst, def) => {
       return Promise.all(proms).then(() => payload);
     return payload;
   };
+  capSize(inst, setSize);
 });
 function handleSetResult(result, final) {
   if (result.issues.length) {
@@ -13954,9 +13995,15 @@ function generateNullableCheck(doc, ctx, schema, accessor, buildsValue = true) {
   doc.write(`}`);
   return outputVar;
 }
+function generateSizeGate(doc, schema, size) {
+  for (const [max, check2] of sizeCaps(schema._zod.def.checks)) {
+    doc.write(`if (${size} > ${numericOperand(max, check2._zod.def.check)}) return INVALID;`);
+  }
+}
 function generateArrayCheck(doc, ctx, schema, accessor, buildsValue = true) {
   const def = schema._zod.def;
   doc.write(`if (!Array.isArray(${accessor})) return INVALID;`);
+  generateSizeGate(doc, schema, `${accessor}.length`);
   const outputVar = buildsValue ? newVar(ctx) : null;
   const iVar = newVar(ctx);
   const elemVar = newVar(ctx);
@@ -14356,6 +14403,7 @@ function literalPropertyKey(ctx, key) {
 function generateMapCheck(doc, ctx, schema, accessor) {
   const def = schema._zod.def;
   doc.write(`if (!(${accessor} instanceof Map)) return INVALID;`);
+  generateSizeGate(doc, schema, `${accessor}.size`);
   const outputVar = newVar(ctx);
   const kVar = newVar(ctx);
   const valVar = newVar(ctx);
@@ -14372,6 +14420,7 @@ function generateMapCheck(doc, ctx, schema, accessor) {
 function generateSetCheck(doc, ctx, schema, accessor) {
   const def = schema._zod.def;
   doc.write(`if (!(${accessor} instanceof Set)) return INVALID;`);
+  generateSizeGate(doc, schema, `${accessor}.size`);
   const outputVar = newVar(ctx);
   const valVar = newVar(ctx);
   doc.write(`const ${outputVar} = new Set();`);
@@ -19685,6 +19734,25 @@ function date4(params) {
 var HERALD_CONTENT_BASE = "https://raw.githubusercontent.com/Kyoonit/hemisphere-content/main/content/";
 var PULSE_MS = 2 * 6e4;
 
+// src/shared/instances.ts
+var MINECRAFT_VERSION = /^[0-9](?:[0-9a-z.-]{0,30}[0-9a-z])?$/;
+function compareMinecraft(a, b) {
+  const parse3 = (v) => {
+    const m = /^(\d+(?:\.\d+)*)(.*)$/.exec(v);
+    return m ? { nums: m[1].split(".").map(Number), rest: m[2] } : { nums: [], rest: v };
+  };
+  const x = parse3(a);
+  const y = parse3(b);
+  for (let i = 0; i < Math.max(x.nums.length, y.nums.length); i++) {
+    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+    if (d) return d;
+  }
+  if (x.rest === y.rest) return 0;
+  if (!x.rest) return 1;
+  if (!y.rest) return -1;
+  return x.rest.localeCompare(y.rest, "en", { numeric: true });
+}
+
 // src/shared/manifest.ts
 var CONTENT_SCHEMA = 1;
 var CONTENT_BASE = "https://raw.githubusercontent.com/Kyoonit/Hemisphere-Launcher/main/content/";
@@ -19748,7 +19816,7 @@ var ClientManifestSchema = external_exports.object({
   schema: external_exports.literal(CONTENT_SCHEMA),
   clientVersion: semver,
   createdAt: external_exports.string().datetime(),
-  minecraft: external_exports.string().regex(/^[0-9][0-9a-z.\-]{0,31}$/),
+  minecraft: external_exports.string().regex(MINECRAFT_VERSION),
   loader: external_exports.object({ type: external_exports.literal("fabric"), version: external_exports.string().regex(/^[0-9][0-9a-z.+\-]{0,31}$/) }),
   mods: external_exports.array(ModEntrySchema).max(300),
   files: external_exports.array(ExtraFileSchema).max(1e3),
@@ -19772,7 +19840,8 @@ var ClientManifestSchema = external_exports.object({
 });
 var ClientRefSchema = external_exports.object({
   clientVersion: semver,
-  minecraft: external_exports.string(),
+  /** instances are named by it: checked like a manifest's */
+  minecraft: external_exports.string().regex(MINECRAFT_VERSION),
   /** relative to CONTENT_BASE */
   manifest: external_exports.string().regex(/^clients\/\d+\.\d+\.\d+\/manifest\.json$/),
   sha512,
@@ -19786,8 +19855,17 @@ var ContentIndexSchema = external_exports.object({
   latest: ClientRefSchema,
   previous: ClientRefSchema.nullable(),
   /** Whether players still on `previous` can join the server (staff switch) */
-  previousCanJoin: external_exports.boolean()
+  previousCanJoin: external_exports.boolean(),
+  /** The next Minecraft, published before the server moves: players may try it early, solo, in a folder of its own
+   *  (the server still plays `latest`). Older launchers ignore it. */
+  early: ClientRefSchema.nullable().optional()
 });
+function nextPrevious(index, latest) {
+  if (!index) return null;
+  if (index.latest.clientVersion === latest.clientVersion) return index.previous;
+  if (index.latest.minecraft === latest.minecraft && index.previous && index.previous.minecraft !== latest.minecraft) return index.previous;
+  return index.latest;
+}
 
 // src/shared/modBrowser.ts
 var MODRINTH_ID = /^[A-Za-z0-9]{8}$/;
@@ -19849,9 +19927,11 @@ var NewsItemSchema = external_exports.object({
   date: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   category: external_exports.enum(NEWS_CATEGORIES),
   title: LocalizedSchema,
-  /** Plain text; blank lines separate paragraphs */
+  /** Text with a few marks (src/shared/richText.ts: bold, italic, bullets…); blank lines separate paragraphs */
   body: LocalizedSchema,
   image: external_exports.string().refine((u) => isAllowedImageUrl(u), "image host not allowed").optional(),
+  /** More pictures, shown small under the text (the reading page opens them big); launchers before 1.0.2 ignore them */
+  gallery: external_exports.array(external_exports.string().refine((u) => isAllowedImageUrl(u), "image host not allowed")).max(8).optional(),
   link: external_exports.object({ label: LocalizedSchema, url: httpsUrl2 }).optional(),
   /** Shown big at the top of the News page */
   featured: external_exports.boolean().optional()
@@ -19938,14 +20018,19 @@ var ContentFileSchema = external_exports.object({
   size: external_exports.number().int().positive().max(15 * 1024 * 1024),
   seal: SealInfoSchema.optional()
 });
+var VaultFileSchema = ContentFileSchema.refine((f) => f.path.startsWith("v2/vaults/") && f.path.endsWith(".bin"), "vault files live in v2/vaults/*.bin");
+var MAX_GALLERY = 8;
 var NewsItemV2Schema = NewsItemSchema.extend({
   ...Window,
   /** Picture published next to the feed (Herald), instead of `image`: v2/images/… in clear, or locked with its vault
    *  (v2/vaults/…-img.bin, listed as the vault's `image`); sha512 and size are the PLAIN picture's */
   imageFile: ContentFileSchema.optional(),
+  /** More pictures (Herald), instead of `gallery`: like `imageFile` (locked ones: v2/vaults/…-img<n>.bin, listed as
+   *  the vault's `gallery`) */
+  galleryFiles: external_exports.array(ContentFileSchema).max(MAX_GALLERY).optional(),
   /** Big card at the top of News until then (overrides `featured`) */
   featuredUntil: instant.optional(),
-  /** Only for players using one of these languages (default: everyone) */
+  /** Content published earlier could aim a news at some languages: one without English is not shown */
   langs: LANGS.optional()
 });
 var MaintenanceSchema = external_exports.object({
@@ -19991,11 +20076,13 @@ var VaultSchema = external_exports.object({
   kind: external_exports.enum(VAULT_KINDS),
   /** When the key is given out (server clock) and the item may be shown */
   opensAt: instant,
-  file: ContentFileSchema.refine((f) => f.path.startsWith("v2/vaults/") && f.path.endsWith(".bin"), "vault files live in v2/vaults/*.bin"),
+  file: VaultFileSchema,
   /** SHA-256 of the decrypted content: only the right key gives it */
   plainSha256: sha256,
   /** The item's picture, locked with the same key (downloaded in advance like the vault) */
-  image: ContentFileSchema.refine((f) => f.path.startsWith("v2/vaults/") && f.path.endsWith(".bin"), "vault files live in v2/vaults/*.bin").optional()
+  image: VaultFileSchema.optional(),
+  /** A news's gallery, locked with the same key (launchers before 1.0.2 ignore it) */
+  gallery: external_exports.array(VaultFileSchema).max(MAX_GALLERY).optional()
 });
 var FeedV2Schema = external_exports.object({
   schema: external_exports.literal(2),
@@ -20038,12 +20125,12 @@ var FeedV2Schema = external_exports.object({
 
 // src/shared/heraldPack.ts
 var MODRINTH_API = "https://api.modrinth.com/v2";
-function modrinthGetter(userAgent, fetchImpl = fetch) {
+function modrinthGetter(userAgent, fetchImpl = fetch, attempts = 5) {
   return async (path) => {
     for (let attempt = 1; ; attempt++) {
       const res = await fetchImpl(`${MODRINTH_API}${path}`, { headers: { "User-Agent": userAgent }, signal: AbortSignal.timeout(2e4) });
       if (res.ok) return await res.json();
-      if (res.status === 429 && attempt < 5) {
+      if (res.status === 429 && attempt < attempts) {
         await new Promise((r) => setTimeout(r, 1e3 * attempt));
         continue;
       }
@@ -20051,6 +20138,7 @@ function modrinthGetter(userAgent, fetchImpl = fetch) {
     }
   };
 }
+var isBigVersion = (v) => /^\d+\.\d+$/.test(v);
 var SEMVER = /^\d+\.\d+\.\d+$/;
 function compareVersions(a, b) {
   const [x, y] = [a, b].map((v) => v.split(".").map(Number));
@@ -20063,8 +20151,49 @@ var PackBaseSchema = external_exports.object({
   /** SHA-512 of the online manifest */
   sha512: external_exports.string().regex(/^[0-9a-f]{128}$/)
 });
+var EARLY_WATCH_EVERY = 30 * 6e4;
+var EARLY_READINESS_TTL = 6 * 36e5;
 var MAX_PACK_FILE = 1024 * 1024;
 var manifestBytesText = (m) => JSON.stringify(m, null, 2) + "\n";
+
+// src/shared/packIndex.ts
+var EarlyBaseSchema = external_exports.object({ clientVersion: external_exports.string().regex(SEMVER), sha512: external_exports.string().regex(/^[0-9a-f]{128}$/) }).nullable();
+var earlyBaseOf = (index) => index.early ? { clientVersion: index.early.clientVersion, sha512: index.early.sha512 } : null;
+var sameEarly = (a, b) => a === null || b === null ? a === b : a.clientVersion === b.clientVersion && a.sha512 === b.sha512;
+function keptEarly(old, latest) {
+  return old?.early && compareMinecraft(old.early.minecraft, latest.minecraft) > 0 ? old.early : null;
+}
+function indexForLatest(old, latest, o) {
+  return {
+    schema: CONTENT_SCHEMA,
+    sequence: o.sequence,
+    updatedAt: o.updatedAt,
+    latest,
+    previous: nextPrevious(old, latest),
+    previousCanJoin: o.previousCanJoin,
+    early: keptEarly(old, latest)
+  };
+}
+var indexForEarly = (old, early, o) => ({ ...old, sequence: o.sequence, updatedAt: o.updatedAt, early });
+var indexWithoutEarly = (old, o) => ({ ...old, sequence: o.sequence, updatedAt: o.updatedAt, early: null });
+function earlyRefusal(index, early) {
+  if (!isBigVersion(early.minecraft)) return `the early access needs a big Minecraft version (like 26.4), not ${early.minecraft}`;
+  if (compareMinecraft(early.minecraft, index.latest.minecraft) <= 0) return `the early access must be for a Minecraft above the server's (${index.latest.minecraft})`;
+  const floor = [index.latest.clientVersion, index.previous?.clientVersion, index.early?.clientVersion].filter((v) => Boolean(v)).sort(compareVersions).pop();
+  if (compareVersions(early.clientVersion, floor) <= 0) return `${early.clientVersion} must be above ${floor}`;
+  return null;
+}
+function latestRefusal(index, latest) {
+  if (!index) return null;
+  if (compareVersions(latest.clientVersion, index.latest.clientVersion) <= 0) return `${latest.clientVersion} is not newer than ${index.latest.clientVersion}`;
+  const early = index.early;
+  if (!early) return null;
+  const cmp = compareMinecraft(latest.minecraft, early.minecraft);
+  if (cmp < 0) return compareVersions(latest.clientVersion, early.clientVersion) < 0 ? null : `${latest.clientVersion} must stay below the early access (${early.clientVersion}) while it is online`;
+  const c = compareVersions(latest.clientVersion, early.clientVersion);
+  if (c > 0 || c === 0 && cmp === 0 && latest.sha512 === early.sha512) return null;
+  return `${latest.clientVersion} must be higher than the early access (${early.clientVersion})`;
+}
 
 // src/shared/sealed.ts
 var MAGIC = [72, 77, 83, 49];
@@ -20112,8 +20241,8 @@ var randomHex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) =>
 function listedFiles(feed) {
   const stored = (f) => f.seal ? { path: f.path, sha512: f.seal.sha512, size: f.seal.size } : { path: f.path, sha512: f.sha512, size: f.size };
   return [
-    ...feed.vaults.flatMap((v) => [v.file, ...v.image ? [v.image] : []]),
-    ...feed.news.flatMap((n) => n.imageFile?.path.startsWith("v2/images/") ? [stored(n.imageFile)] : []),
+    ...feed.vaults.flatMap((v) => [v.file, ...v.image ? [v.image] : [], ...v.gallery ?? []]),
+    ...feed.news.flatMap((n) => [...n.imageFile ? [n.imageFile] : [], ...n.galleryFiles ?? []].flatMap((f) => f.path.startsWith("v2/images/") ? [stored(f)] : [])),
     ...feed.backgrounds.flatMap((b) => b.image.path.startsWith("v2/images/") ? [stored(b.image)] : [])
   ];
 }
@@ -20126,7 +20255,7 @@ async function buildRelease(job, contentDir, key, now = /* @__PURE__ */ new Date
   if (job.schema === 2) {
     const feed2 = await buildV2(job, contentDir, key, now);
     const pack = await buildPack(job, contentDir, key, read, now);
-    return { writes: [...feed2, ...pack.writes], packSealed: pack.packSealed };
+    return { writes: [...feed2, ...pack.writes], packSealed: pack.packSealed, ...pack.earlyDone ? { earlyDone: pack.earlyDone } : {} };
   }
   const feed = FeedSchema.parse({ ...job.feed, schema: 1, sequence: job.sequence, updatedAt: now.toISOString() });
   const bytes = Buffer.from(JSON.stringify(feed, null, 2) + "\n");
@@ -20190,14 +20319,17 @@ async function buildPack(job, contentDir, key, read, now) {
     if (repo?.files[ref.manifest]) return void (files[ref.manifest] = repo.files[ref.manifest]);
     const plain = await manifestOf(contentDir, read, repo?.files ?? {}, ref.manifest);
     if (!plain || sha5123(plain) !== ref.sha512) throw new PackError(`mod pack: ${ref.manifest} is missing or changed`);
-    const m2 = await sealManifest(plain);
-    out.push({ path: `${contentDir}/${m2.path}`, bytes: m2.bytes });
-    files[ref.manifest] = m2.entry;
+    const m = await sealManifest(plain);
+    out.push({ path: `${contentDir}/${m.path}`, bytes: m.bytes });
+    files[ref.manifest] = m.entry;
   };
+  if (job.pack && job.early) throw new PackError("mod pack: one change at a time");
+  if (job.early) return buildEarly(job.early, contentDir, key, repo, now, keys?.next ?? null, carry, out, files);
   if (!job.pack) {
     if (!repo || repo.sealed || !keys?.next) return { writes: [], packSealed: false };
     await carry(repo.index.latest);
     if (repo.index.previous) await carry(repo.index.previous);
+    if (repo.index.early) await carry(repo.index.early);
     out.push({ path: `${contentDir}/index.bin`, bytes: await sealDocument(repo.text, key, keys.next, files, repo.sig) });
     return { writes: out, packSealed: true };
   }
@@ -20212,34 +20344,74 @@ async function buildPack(job, contentDir, key, read, now) {
   const index = repo?.index ?? null;
   if (index && index.latest.sha512 === sha5123(bytes)) return { writes: [], packSealed: false };
   if (index && index.latest.sha512 !== base.sha512) throw new PackError(`mod pack: the online pack changed meanwhile (now ${index.latest.clientVersion}). Make the change again from it.`);
-  if (index && compareVersions(manifest.clientVersion, index.latest.clientVersion) <= 0) throw new PackError(`mod pack: ${manifest.clientVersion} is not newer than ${index.latest.clientVersion}`);
-  if (index?.previous?.clientVersion === manifest.clientVersion) throw new PackError(`mod pack: ${manifest.clientVersion} was already published once. Use a new version number.`);
+  const refusal = latestRefusal(index, { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, sha512: sha5123(bytes) });
+  if (refusal) throw new PackError(`mod pack: ${refusal}`);
   if (!keys?.next) throw new Error("no key to seal the pack index");
+  const verbatim = index?.early?.sha512 === sha5123(bytes) ? index.early : null;
+  const rel = verbatim ? verbatim.manifest : `clients/${manifest.clientVersion}/manifest.json`;
+  if (verbatim) await carry(verbatim);
+  else {
+    await writeConfigFiles(manifest, job.pack.fileBytes, contentDir, out);
+    const m = await sealManifest(bytes);
+    out.push({ path: `${contentDir}/${m.path}`, bytes: m.bytes });
+    files[rel] = m.entry;
+  }
+  const latest = { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, manifest: rel, sha512: sha5123(bytes), size: bytes.length };
+  const next = ContentIndexSchema.parse(indexForLatest(index, latest, { previousCanJoin: job.pack.previousCanJoin, sequence: Math.max(index?.sequence ?? 0, base.sequence) + 1, updatedAt: now.toISOString() }));
+  if (next.previous) await carry(next.previous);
+  if (next.early) await carry(next.early);
+  out.push({ path: `${contentDir}/index.bin`, bytes: await sealDocument(JSON.stringify(next, null, 2) + "\n", key, keys.next, files) });
+  return { writes: out, packSealed: true };
+}
+async function writeConfigFiles(manifest, fileBytes, contentDir, out) {
   for (const f of manifest.files) {
     const at = f.url.match(/\/clients\/files\/([0-9a-f]{32})\.bin$/);
-    const file2 = Buffer.from(job.pack.fileBytes?.[f.sha512] ?? "", "base64");
+    const file2 = Buffer.from(fileBytes?.[f.sha512] ?? "", "base64");
     if (!f.seal || !at) throw new PackError(`mod pack: ${f.path} is not sealed`);
     if (sha5123(file2) !== f.seal.sha512 || file2.length !== f.seal.size) throw new PackError(`mod pack: ${f.path} does not match the pack`);
     out.push({ path: `${contentDir}/clients/files/${at[1]}.bin`, bytes: file2 });
   }
+}
+async function buildEarly(job, contentDir, key, repo, now, nextKey, carry, out, files) {
+  if (job.action !== "publish" && job.action !== "stop") throw new PackError("mod pack: unknown early access action");
+  const index = repo?.index;
+  if (!index) throw new PackError("mod pack: there is no server's pack to try early next to");
+  const earlyBase = EarlyBaseSchema.parse(job.earlyBase);
+  const done = (writes, packSealed) => ({ writes, packSealed, earlyDone: job.proposalId });
+  const stamp = (base2) => ({ sequence: Math.max(index.sequence, base2?.sequence ?? 0) + 1, updatedAt: now.toISOString() });
+  const staleEarly = () => new PackError("mod pack: the early access online changed meanwhile. Make the change again from it.");
+  const publishIndex = async (next) => {
+    if (!nextKey) throw new Error("no key to seal the pack index");
+    for (const ref of [next.latest, next.previous, next.early]) if (ref && !files[ref.manifest]) await carry(ref);
+    out.push({ path: `${contentDir}/index.bin`, bytes: await sealDocument(JSON.stringify(ContentIndexSchema.parse(next), null, 2) + "\n", key, nextKey, files) });
+    return done(out, true);
+  };
+  if (job.action === "stop") {
+    if (!index.early) return done([], false);
+    if (!sameEarly(earlyBaseOf(index), earlyBase)) throw staleEarly();
+    return publishIndex(indexWithoutEarly(index, stamp()));
+  }
+  let manifest;
+  try {
+    manifest = ClientManifestSchema.parse(job.manifest);
+  } catch (err) {
+    throw new PackError(`mod pack: ${errorText(err)}`);
+  }
+  const base = PackBaseSchema.parse(job.basedOn);
+  const bytes = Buffer.from(manifestBytesText(manifest));
+  if (index.early?.sha512 === sha5123(bytes)) return done([], false);
+  if (index.latest.sha512 !== base.sha512) throw new PackError(`mod pack: the online pack changed meanwhile (now ${index.latest.clientVersion}). Make the change again from it.`);
+  if (!sameEarly(earlyBaseOf(index), earlyBase)) throw staleEarly();
+  const refusal = earlyRefusal(index, manifest);
+  if (refusal) throw new PackError(`mod pack: ${refusal}`);
+  if (!nextKey) throw new Error("no key to seal the pack index");
+  await writeConfigFiles(manifest, job.fileBytes, contentDir, out);
   const rel = `clients/${manifest.clientVersion}/manifest.json`;
   const m = await sealManifest(bytes);
   out.push({ path: `${contentDir}/${m.path}`, bytes: m.bytes });
   files[rel] = m.entry;
-  const latest = { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, manifest: rel, sha512: sha5123(bytes), size: bytes.length };
-  const previous = index ? index.latest.clientVersion !== latest.clientVersion ? index.latest : index.previous : null;
-  if (previous) await carry(previous);
-  const next = ContentIndexSchema.parse({
-    schema: CONTENT_SCHEMA,
-    // never lower than the pack it replaces (launchers refuse an older index), even when it was read elsewhere
-    sequence: Math.max(index?.sequence ?? 0, base.sequence) + 1,
-    updatedAt: now.toISOString(),
-    latest,
-    previous,
-    previousCanJoin: job.pack.previousCanJoin
-  });
-  out.push({ path: `${contentDir}/index.bin`, bytes: await sealDocument(JSON.stringify(next, null, 2) + "\n", key, keys.next, files) });
-  return { writes: out, packSealed: true };
+  const early = { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, manifest: rel, sha512: sha5123(bytes), size: bytes.length };
+  return publishIndex(indexForEarly(index, early, stamp(base)));
 }
 function checkOnModrinth(manifest, versions) {
   const m = ClientManifestSchema.parse(manifest);
@@ -20294,17 +20466,18 @@ async function main() {
       }
       f.b64 = (await fetchFile(f.path)).toString("base64");
     }
-    if (job.pack) {
-      const manifest = ClientManifestSchema.parse(job.pack.manifest);
+    const change = job.pack ?? (job.early?.action === "publish" ? job.early : null);
+    if (change) {
+      const manifest = ClientManifestSchema.parse(change.manifest);
       const get = modrinthGetter("Kyoonit/Hemisphere-Launcher (Herald publisher)");
       const ids = manifest.mods.flatMap((m) => m.source ? [m.source.modrinth.versionId] : []);
       const versions = [];
       for (let i = 0; i < ids.length; i += 50) versions.push(...await get(`/versions?ids=${encodeURIComponent(JSON.stringify(ids.slice(i, i + 50)))}`));
       checkOnModrinth(manifest, versions);
-      job.pack.fileBytes = {};
+      change.fileBytes = {};
       for (const f of manifest.files) {
         try {
-          job.pack.fileBytes[f.sha512] = (await fetchFile(`pack/${f.sha512.slice(0, 64)}.bin`)).toString("base64");
+          change.fileBytes[f.sha512] = (await fetchFile(`pack/${f.sha512.slice(0, 64)}.bin`)).toString("base64");
         } catch {
           throw new PackError(`mod pack: file ${f.path} could not be fetched`);
         }
@@ -20349,7 +20522,7 @@ async function main() {
       }
       commit = git("rev-parse", "HEAD");
     } else for (const p of removed) execFileSync(process.platform === "win32" ? "cmd" : "rm", process.platform === "win32" ? ["/c", "del", join(repo, p)] : ["-f", join(repo, p)]);
-    await call("/internal/done", { id: job.id, commit, packSealed: release.packSealed });
+    await call("/internal/done", { id: job.id, commit, packSealed: release.packSealed, ...release.earlyDone ? { early: release.earlyDone } : {} });
     console.log("Published.");
   } catch (err) {
     console.error("Refused: the reason is shown in Herald.");
