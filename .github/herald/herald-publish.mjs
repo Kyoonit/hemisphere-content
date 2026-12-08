@@ -10,6 +10,25 @@ import { createHash as createHash2, createPrivateKey, createPublicKey, verify } 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
+// tools/herald/publishGit.ts
+var PUSH_TRIES = 4;
+async function commitOnNewest(git, branch, write, tries = PUSH_TRIES) {
+  for (let attempt = 1; ; attempt++) {
+    git("fetch", "-q", "origin", branch);
+    git("reset", "-q", "--hard", `origin/${branch}`);
+    const { add, remove } = await write();
+    if (remove.length) git("rm", "-q", "--", ...remove);
+    git("add", "--", ...add);
+    git("commit", "-q", "-m", "Herald publish");
+    try {
+      git("push", "-q", "origin", `HEAD:${branch}`);
+      return git("rev-parse", "HEAD");
+    } catch (err) {
+      if (attempt >= tries) throw err;
+    }
+  }
+}
+
 // tools/herald/publisher.ts
 import { createHash, sign } from "node:crypto";
 
@@ -19790,6 +19809,15 @@ var FileRefSchema = external_exports.object({
   size: external_exports.number().int().nonnegative().max(512 * 1024 * 1024)
 });
 var MOD_CATEGORIES = ["performance", "voice", "visual", "comfort", "library"];
+var COMPAT_RANGE_MAX = 64;
+var COMPAT_RANGES_MAX = 16;
+var COMPAT_BREAKS_KEY = /^[a-z0-9_.-]{1,64}$/;
+var COMPAT_BREAKS_RANGE_MAX = 128;
+var COMPAT_BREAKS_MAX = 32;
+var ModCompatSchema = external_exports.object({
+  fabricloader: external_exports.array(external_exports.string().min(1).max(COMPAT_RANGE_MAX)).max(COMPAT_RANGES_MAX).optional(),
+  breaks: external_exports.record(external_exports.string().regex(COMPAT_BREAKS_KEY), external_exports.string().max(COMPAT_BREAKS_RANGE_MAX)).refine((b) => Object.keys(b).length <= COMPAT_BREAKS_MAX, `at most ${COMPAT_BREAKS_MAX} mods`).optional()
+});
 var ModEntrySchema = external_exports.object({
   id: slug,
   name: external_exports.string().min(1).max(64),
@@ -19803,7 +19831,8 @@ var ModEntrySchema = external_exports.object({
   requires: external_exports.array(slug),
   version: external_exports.string().min(1).max(64),
   file: FileRefSchema.refine((f) => f.path.startsWith("mods/") && f.path.endsWith(".jar"), "mods must be mods/*.jar"),
-  source: external_exports.object({ modrinth: external_exports.object({ projectId: external_exports.string(), versionId: external_exports.string() }) }).optional()
+  source: external_exports.object({ modrinth: external_exports.object({ projectId: external_exports.string(), versionId: external_exports.string() }) }).optional(),
+  compat: ModCompatSchema.optional()
 });
 var ExtraFileSchema = FileRefSchema.extend({
   /** enforced = always reset to this content; default = copied once, then the player owns it */
@@ -20498,30 +20527,23 @@ async function main() {
       }
     }
     const read = (path) => existsSync(join(repo, path)) ? readFileSync(join(repo, path)) : legacy.get(path) ?? null;
-    const release = await buildRelease(job, contentDir, key, /* @__PURE__ */ new Date(), read);
-    for (const f of release.writes) {
-      mkdirSync(dirname(join(repo, f.path)), { recursive: true });
-      writeFileSync(join(repo, f.path), f.bytes);
-    }
-    const removed = job.schema === 2 ? walk(repo, join(repo, contentDir)).filter((p) => !p.endsWith(".bin")) : [];
+    let release;
+    const writeRelease = async () => {
+      release = await buildRelease(job, contentDir, key, /* @__PURE__ */ new Date(), read);
+      for (const f of release.writes) {
+        mkdirSync(dirname(join(repo, f.path)), { recursive: true });
+        writeFileSync(join(repo, f.path), f.bytes);
+      }
+      const remove = job.schema === 2 ? walk(repo, join(repo, contentDir)).filter((p) => !p.endsWith(".bin")) : [];
+      return { add: release.writes.map((f) => f.path), remove };
+    };
     let commit = "local";
     if (process.env.HERALD_NO_GIT !== "1") {
       const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
       git("config", "user.name", "Herald Publisher");
       git("config", "user.email", "herald-publisher@users.noreply.github.com");
-      if (removed.length) git("rm", "-q", "--", ...removed);
-      git("add", "--", ...release.writes.map((f) => f.path));
-      git("commit", "-q", "-m", "Herald publish");
-      for (let attempt = 1; ; attempt++) {
-        try {
-          git("push", "-q", "origin", "HEAD");
-          break;
-        } catch (err) {
-          if (attempt >= 3) throw err;
-        }
-      }
-      commit = git("rev-parse", "HEAD");
-    } else for (const p of removed) execFileSync(process.platform === "win32" ? "cmd" : "rm", process.platform === "win32" ? ["/c", "del", join(repo, p)] : ["-f", join(repo, p)]);
+      commit = await commitOnNewest(git, process.env.GITHUB_REF_NAME || "main", writeRelease);
+    } else for (const p of (await writeRelease()).remove) execFileSync(process.platform === "win32" ? "cmd" : "rm", process.platform === "win32" ? ["/c", "del", join(repo, p)] : ["-f", join(repo, p)]);
     await call("/internal/done", { id: job.id, commit, packSealed: release.packSealed, ...release.earlyDone ? { early: release.earlyDone } : {} });
     console.log("Published.");
   } catch (err) {
