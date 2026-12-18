@@ -19753,8 +19753,15 @@ function date4(params) {
 var HERALD_CONTENT_BASE = "https://raw.githubusercontent.com/Kyoonit/hemisphere-content/main/content/";
 var PULSE_MS = 2 * 6e4;
 
-// src/shared/instances.ts
-var MINECRAFT_VERSION = /^[0-9](?:[0-9a-z.-]{0,30}[0-9a-z])?$/;
+// src/shared/minecraftVersion.ts
+var NEW_NUMBERING = 26;
+function parseMinecraft(v) {
+  const m = /^(\d{1,3}(?:\.\d{1,3}){1,2})(?:-(snapshot|pre|rc)-?\d+)?$/.exec(v);
+  if (!m) return null;
+  const nums = m[1].split(".").map(Number);
+  const pre = m[2] ?? null;
+  return nums[0] >= NEW_NUMBERING ? { line: `${nums[0]}.${nums[1]}`, hotfix: nums[2] ?? 0, pre } : { line: nums.join("."), hotfix: 0, pre };
+}
 function compareMinecraft(a, b) {
   const parse3 = (v) => {
     const m = /^(\d+(?:\.\d+)*)(.*)$/.exec(v);
@@ -19771,6 +19778,10 @@ function compareMinecraft(a, b) {
   if (!y.rest) return -1;
   return x.rest.localeCompare(y.rest, "en", { numeric: true });
 }
+var isRelease = (v) => parseMinecraft(v)?.pre === null;
+
+// src/shared/instances.ts
+var MINECRAFT_VERSION = /^[0-9](?:[0-9a-z.-]{0,30}[0-9a-z])?$/;
 
 // src/shared/manifest.ts
 var CONTENT_SCHEMA = 1;
@@ -20167,7 +20178,6 @@ function modrinthGetter(userAgent, fetchImpl = fetch, attempts = 5) {
     }
   };
 }
-var isBigVersion = (v) => /^\d+\.\d+$/.test(v);
 var SEMVER = /^\d+\.\d+\.\d+$/;
 function compareVersions(a, b) {
   const [x, y] = [a, b].map((v) => v.split(".").map(Number));
@@ -20206,7 +20216,7 @@ function indexForLatest(old, latest, o) {
 var indexForEarly = (old, early, o) => ({ ...old, sequence: o.sequence, updatedAt: o.updatedAt, early });
 var indexWithoutEarly = (old, o) => ({ ...old, sequence: o.sequence, updatedAt: o.updatedAt, early: null });
 function earlyRefusal(index, early) {
-  if (!isBigVersion(early.minecraft)) return `the early access needs a big Minecraft version (like 26.4), not ${early.minecraft}`;
+  if (!isRelease(early.minecraft)) return `the early access needs a Minecraft release (like 26.4 or 26.4.1), not ${early.minecraft}`;
   if (compareMinecraft(early.minecraft, index.latest.minecraft) <= 0) return `the early access must be for a Minecraft above the server's (${index.latest.minecraft})`;
   const floor = [index.latest.clientVersion, index.previous?.clientVersion, index.early?.clientVersion].filter((v) => Boolean(v)).sort(compareVersions).pop();
   if (compareVersions(early.clientVersion, floor) <= 0) return `${early.clientVersion} must be above ${floor}`;
@@ -20442,7 +20452,7 @@ async function buildEarly(job, contentDir, key, repo, now, nextKey, carry, out, 
   const early = { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, manifest: rel, sha512: sha5123(bytes), size: bytes.length };
   return publishIndex(indexForEarly(index, early, stamp(base)));
 }
-function checkOnModrinth(manifest, versions) {
+function checkOnModrinth(manifest, versions, accepted = []) {
   const m = ClientManifestSchema.parse(manifest);
   const wrong = [];
   for (const mod of m.mods) {
@@ -20451,7 +20461,7 @@ function checkOnModrinth(manifest, versions) {
     const file2 = v?.files.find((f) => f.hashes.sha512 === mod.file.sha512);
     if (!src || !v || v.project_id !== src.projectId) wrong.push(`${mod.name}: not on Modrinth`);
     else if (!file2 || file2.url !== mod.file.url || file2.size !== mod.file.size) wrong.push(`${mod.name}: the file is not Modrinth's`);
-    else if (!v.game_versions.includes(m.minecraft) || !v.loaders.includes("fabric")) wrong.push(`${mod.name}: not made for Minecraft ${m.minecraft} (Fabric)`);
+    else if (!v.game_versions.includes(m.minecraft) && !accepted.includes(v.id) || !v.loaders.includes("fabric")) wrong.push(`${mod.name}: not made for Minecraft ${m.minecraft} (Fabric)`);
   }
   if (wrong.length) throw new PackError(`mod pack: ${wrong.join(" \xB7 ")}`);
 }
@@ -20502,7 +20512,7 @@ async function main() {
       const ids = manifest.mods.flatMap((m) => m.source ? [m.source.modrinth.versionId] : []);
       const versions = [];
       for (let i = 0; i < ids.length; i += 50) versions.push(...await get(`/versions?ids=${encodeURIComponent(JSON.stringify(ids.slice(i, i + 50)))}`));
-      checkOnModrinth(manifest, versions);
+      checkOnModrinth(manifest, versions, change.accepted);
       change.fileBytes = {};
       for (const f of manifest.files) {
         try {
