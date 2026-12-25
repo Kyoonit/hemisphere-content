@@ -6,7 +6,7 @@ var __export = (target, all) => {
 
 // tools/herald/publish-run.ts
 import { execFileSync } from "node:child_process";
-import { createHash as createHash2, createPrivateKey, createPublicKey, verify } from "node:crypto";
+import { createHash as createHash2, createPrivateKey } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
@@ -30,7 +30,7 @@ async function commitOnNewest(git, branch, write, tries = PUSH_TRIES) {
 }
 
 // tools/herald/publisher.ts
-import { createHash, sign } from "node:crypto";
+import { createHash, createPublicKey, sign, verify } from "node:crypto";
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -19787,7 +19787,7 @@ var MINECRAFT_VERSION = /^[0-9](?:[0-9a-z.-]{0,30}[0-9a-z])?$/;
 var CONTENT_SCHEMA = 1;
 var CONTENT_BASE = "https://raw.githubusercontent.com/Kyoonit/Hemisphere-Launcher/main/content/";
 var HERALD_TEST_CONTENT_BASE = "https://raw.githubusercontent.com/Kyoonit/herald-test-content/main/content/";
-var PACK_BASES = [CONTENT_BASE, HERALD_CONTENT_BASE, HERALD_TEST_CONTENT_BASE];
+var PACK_BASES = [CONTENT_BASE, HERALD_CONTENT_BASE, HERALD_TEST_CONTENT_BASE, "https://raw.githubusercontent.com/HemisphereSMP/hemisphere-content/main/content/"];
 var ALLOWED_ROOTS = ["mods", "config", "resourcepacks", "shaderpacks"];
 var WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 function isSafeRelativePath(path) {
@@ -19798,6 +19798,15 @@ function isSafeRelativePath(path) {
   if (!ALLOWED_ROOTS.includes(parts[0]) || parts.length < 2) return false;
   return parts.every((p) => p !== "" && p !== "." && p !== ".." && !p.endsWith(".") && !p.endsWith(" ") && !WINDOWS_RESERVED.test(p));
 }
+function staysInFolder(url2, folder) {
+  const path = url2.split(/[?#]/)[0];
+  if (/[\u0000-\u001f\\]|%(?:25)*(?:2e|2f|5c)/i.test(path) || /\/\.{1,2}(?:\/|$)/.test(path)) return false;
+  try {
+    return url2.startsWith(folder) && new URL(url2).href.startsWith(folder);
+  } catch {
+    return false;
+  }
+}
 function isAllowedDownloadUrl(url2, contentBase = PACK_BASES) {
   let u;
   try {
@@ -19807,7 +19816,7 @@ function isAllowedDownloadUrl(url2, contentBase = PACK_BASES) {
   }
   if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
   if (u.hostname === "cdn.modrinth.com") return true;
-  return (typeof contentBase === "string" ? [contentBase] : contentBase).some((b) => url2.startsWith(b)) && !u.pathname.includes("/../");
+  return (typeof contentBase === "string" ? [contentBase] : contentBase).some((b) => staysInFolder(url2, b));
 }
 var sha512 = external_exports.string().regex(/^[0-9a-f]{128}$/, "sha512 must be 128 lowercase hex chars");
 var semver = external_exports.string().regex(/^\d+\.\d+\.\d+$/, "version must look like 1.2.3");
@@ -19923,6 +19932,10 @@ var ModPolicySchema = external_exports.object({
   ).max(500)
 });
 
+// src/shared/schedule.ts
+var CLOSED_PAST_MS = 30 * 6e4;
+var SAID_OPEN_MS = 10 * 6e4;
+
 // src/shared/events.ts
 var httpsUrl = external_exports.string().refine((s) => {
   try {
@@ -19949,7 +19962,7 @@ function isAllowedImageUrl(url2, contentBase = CONTENT_BASE) {
   try {
     const u = new URL(url2);
     if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
-    return url2.startsWith(contentBase) || u.hostname === "hemispheresurvival.club";
+    return staysInFolder(url2, contentBase) || u.hostname === "hemispheresurvival.club";
   } catch {
     return false;
   }
@@ -19985,7 +19998,9 @@ var FeedSchema = external_exports.object({
     active: external_exports.boolean(),
     message: LocalizedSchema,
     /** optional end time shown to players (ISO with timezone) */
-    until: external_exports.string().datetime({ offset: true }).optional()
+    until: external_exports.string().datetime({ offset: true }).optional(),
+    /** Survival is closed: nobody can join until the staff reopen (feedV2.ts) */
+    closed: external_exports.boolean().optional()
   }),
   restart: external_exports.object({
     time: external_exports.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
@@ -20035,6 +20050,7 @@ var FeedSchema = external_exports.object({
 });
 
 // src/shared/feedV2.ts
+var CONTENT_OWNERS = ["Kyoonit", "HemisphereSMP"];
 var FEED_V2_SEALED_PATH = "v2/feed.bin";
 var instant = external_exports.string().datetime({ offset: true });
 var id = external_exports.string().regex(/^[a-z0-9-]{1,64}$/);
@@ -20080,7 +20096,10 @@ var MaintenanceSchema = external_exports.object({
   announceFrom: instant.optional(),
   start: instant,
   /** Expected end; without one it lasts until the staff ends it (a new feed with `end` set) */
-  end: instant.optional()
+  end: instant.optional(),
+  /** Nobody can join until the staff reopen (Survival's door, heraldDoor.ts): shown « closed », past `end` too. Absent, or an
+   *  older launcher: a maintenance as before */
+  closed: external_exports.boolean().optional()
 });
 var RestartRuleSchema = external_exports.object({
   /** In force from this instant (the newest rule already in force wins) */
@@ -20143,8 +20162,10 @@ var FeedV2Schema = external_exports.object({
   support: FeedSchema.shape.support,
   discordAppId: FeedSchema.shape.discordAppId,
   staffCode: FeedSchema.shape.staffCode,
-  /** Signed move of the content (an official repository one day): launchers read from there next time */
-  contentBase: external_exports.string().regex(/^https:\/\/raw\.githubusercontent\.com\/[\w.-]+\/[\w.-]+\/[\w.-]+\/[\w./-]*\/$/).optional()
+  /** Signed move of the content (an official repository one day): launchers read from there next time. Only to the
+   *  main branch of a repository of the owner: GitHub also serves there, by its commit or its number, what anybody
+   *  proposes to a public one */
+  contentBase: external_exports.string().regex(/^https:\/\/raw\.githubusercontent\.com\/[\w.-]+\/[\w.-]+\/main\/[\w./-]*\/$/).refine((u) => CONTENT_OWNERS.some((owner) => staysInFolder(u, `https://raw.githubusercontent.com/${owner}/`)), "not a repository of Hemisphere").optional()
 }).superRefine((f, ctx) => {
   const seen = /* @__PURE__ */ new Set();
   const unique = (kind, ids) => {
@@ -20162,6 +20183,10 @@ var FeedV2Schema = external_exports.object({
   unique("vault", f.vaults.map((v) => v.id));
   for (const k of Object.keys(f.vaultKeys)) if (!seen.has(`vault:${k}`)) ctx.addIssue({ code: "custom", message: `key for unknown vault ${k}` });
 });
+
+// src/main/core/remote/publicKey.ts
+var CONTENT_PUBLIC_KEY = "MCowBQYDK2VwAyEA+wQdi8YUFbXGhXFFnuWBC4pmbgPhwnwiSBcPO4nM6YQ=";
+var CONTENT_BACKUP_KEY = "MCowBQYDK2VwAyEACR4JfLK3wN2NnYZp53Y4ipE20L5Jii3N14NXId5K5/0=";
 
 // src/shared/heraldPack.ts
 var MODRINTH_API = "https://api.modrinth.com/v2";
@@ -20184,8 +20209,13 @@ function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
   return 0;
 }
+function changedProjects(before, next) {
+  const was = new Map((before?.mods ?? []).flatMap((m) => m.source ? [[m.id, m.source.modrinth.projectId]] : []));
+  return next.mods.filter((m) => was.has(m.id) && m.source?.modrinth.projectId !== was.get(m.id));
+}
 var PackBaseSchema = external_exports.object({
-  sequence: external_exports.number().int().nonnegative(),
+  /** Bounded: the next index is one above it, and launchers never go back (a real one grows by one a publication) */
+  sequence: external_exports.number().int().nonnegative().max(1e9),
   clientVersion: external_exports.string().regex(SEMVER),
   /** SHA-512 of the online manifest */
   sha512: external_exports.string().regex(/^[0-9a-f]{128}$/)
@@ -20275,6 +20305,21 @@ async function unseal(file2, key) {
 // tools/herald/publisher.ts
 var PackError = class extends Error {
 };
+var DamagedPack = class extends Error {
+  what;
+  constructor(what, detail = "") {
+    super(`The pack online ${what}: a new installation could not play any more. Nothing goes out, the news neither. Publish again in 5 minutes; the same answer: tell the Owner.${detail && ` (${detail.slice(0, 120)})`}`);
+    this.what = what;
+  }
+};
+var asPackError = (err) => !(err instanceof PackError) && (err && typeof err === "object" && "issues" in err || err instanceof Error && /^Modrinth .*: HTTP 4(?!08|29)\d\d$/.test(err.message)) ? new PackError(`mod pack: ${errorText(err)}`) : err;
+function partOf(schema, value) {
+  try {
+    return schema.parse(value);
+  } catch (err) {
+    throw asPackError(err);
+  }
+}
 var sha5123 = (b) => createHash("sha512").update(b).digest("hex");
 var randomHex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
 function listedFiles(feed) {
@@ -20289,11 +20334,11 @@ async function sealDocument(text, signingKey, runKey, files, sig) {
   const doc = { doc: text, sig: sig ?? sign(null, Buffer.from(text), signingKey).toString("base64"), ...files ? { files } : {} };
   return Buffer.from(await seal(new TextEncoder().encode(JSON.stringify(doc)), fromB64(runKey.key), runKey.id, 4096));
 }
-async function buildRelease(job, contentDir, key, now = /* @__PURE__ */ new Date(), read = () => null) {
+async function buildRelease(job, contentDir, key, now = /* @__PURE__ */ new Date(), read = () => null, home = null, first = null) {
   if (!/^[a-z0-9-]+$/.test(contentDir)) throw new Error(`bad content folder: ${contentDir}`);
   if (job.schema === 2) {
-    const feed2 = await buildV2(job, contentDir, key, now);
-    const pack = await buildPack(job, contentDir, key, read, now);
+    const feed2 = await buildV2(job, contentDir, key, now, home);
+    const pack = await buildPack(job, contentDir, key, read, now, first);
     return { writes: [...feed2, ...pack.writes], packSealed: pack.packSealed, ...pack.earlyDone ? { earlyDone: pack.earlyDone } : {} };
   }
   const feed = FeedSchema.parse({ ...job.feed, schema: 1, sequence: job.sequence, updatedAt: now.toISOString() });
@@ -20307,10 +20352,13 @@ async function buildRelease(job, contentDir, key, now = /* @__PURE__ */ new Date
   };
 }
 var errorText = (err) => err && typeof err === "object" && "issues" in err && Array.isArray(err.issues) ? err.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join(" \xB7 ") : err instanceof Error ? err.message : String(err);
-async function buildV2(job, contentDir, key, now) {
+var MAX_FEED = 512 * 1024;
+async function buildV2(job, contentDir, key, now, home) {
   if (!job.seal?.feed) throw new Error("no key to seal the feed");
   const feed = FeedV2Schema.parse({ ...job.feed, schema: 2, sequence: job.sequence, updatedAt: now.toISOString() });
+  if (feed.contentBase && feed.contentBase !== home) throw new Error("the feed sends the launchers to another place than this repository");
   const out = [{ path: `${contentDir}/${FEED_V2_SEALED_PATH}`, bytes: await sealDocument(JSON.stringify(feed, null, 2) + "\n", key, job.seal.feed) }];
+  if (out[0].bytes.length > MAX_FEED) throw new Error(`the feed is too big for the launchers (${Math.ceil(out[0].bytes.length / 1024)} KB, 512 at most): nothing was published`);
   const listed = listedFiles(feed);
   for (const f of job.files ?? []) {
     const entry = listed.find((l) => l.path === f.path);
@@ -20323,17 +20371,72 @@ async function buildV2(job, contentDir, key, now) {
   for (const l of listed) if (!(job.files ?? []).some((f) => f.path === l.path)) throw new Error(`file ${l.path} is listed but missing from the job`);
   return out;
 }
-async function readIndex(contentDir, read, current) {
+async function readIndex(contentDir, read, key, current) {
+  const repo = await openIndex(contentDir, read, current).catch((err) => {
+    throw new DamagedPack("cannot be opened", errorText(err));
+  });
+  if (!repo && current) throw new DamagedPack("is gone");
+  if (!repo) return null;
+  if (!isOurs(repo, key)) throw new DamagedPack("does not have the content signature");
+  for (const ref of [repo.index.latest, repo.index.early]) {
+    if (ref) await onlineManifest(contentDir, read, repo.files, ref).catch((err) => {
+      throw new DamagedPack("has a list of mods that is missing or changed", errorText(err));
+    });
+  }
+  return repo;
+}
+async function openIndex(contentDir, read, current) {
   const sealed = read(`${contentDir}/index.bin`);
   if (sealed) {
     if (!current) throw new Error("the pack index is sealed but no key was given to read it");
     const doc = JSON.parse(new TextDecoder().decode(await unseal(new Uint8Array(sealed), fromB64(current.key))));
-    return { text: doc.doc, sig: doc.sig, index: ContentIndexSchema.parse(JSON.parse(doc.doc)), files: doc.files ?? {}, sealed: true };
+    return { sealed: true, text: doc.doc, sig: doc.sig, index: ContentIndexSchema.parse(JSON.parse(doc.doc)), files: doc.files ?? {} };
   }
   const clear = read(`${contentDir}/index.json`);
   if (!clear) return null;
   const sig = read(`${contentDir}/index.json.sig`)?.toString("utf8").trim() ?? "";
-  return { text: clear.toString("utf8"), sig, index: ContentIndexSchema.parse(JSON.parse(clear.toString("utf8"))), files: {}, sealed: false };
+  return { sealed: false, text: clear.toString("utf8"), sig, index: ContentIndexSchema.parse(JSON.parse(clear.toString("utf8"))), files: {} };
+}
+function isOurs(repo, key) {
+  const own2 = createPublicKey(key);
+  const signedBy = (k) => typeof repo.sig === "string" && verify(null, Buffer.from(repo.text), k, Buffer.from(repo.sig, "base64"));
+  const takesOver = own2.export({ format: "der", type: "spki" }).toString("base64") === CONTENT_BACKUP_KEY;
+  return signedBy(own2) || takesOver && signedBy(createPublicKey({ key: Buffer.from(CONTENT_PUBLIC_KEY, "base64"), format: "der", type: "spki" }));
+}
+function refuseNoPack(repo, manifest, basedOn, first) {
+  if (repo || manifest.clientVersion === first) return;
+  throw new PackError(`mod pack: this change was made from the pack online (${partOf(PackBaseSchema, basedOn).clientVersion}), and the content repository has none now. Someone may have removed it: tell the Owner before this change is sent again.`);
+}
+async function packBefore(contentDir, key, get, change) {
+  const found = /* @__PURE__ */ new Map();
+  try {
+    const text = await get("index.json");
+    const sig = await get("index.json.sig");
+    if (!text || !sig || !verify(null, text, createPublicKey(key), Buffer.from(sig.toString("utf8").trim(), "base64"))) return found;
+    const index = ContentIndexSchema.parse(JSON.parse(text.toString("utf8")));
+    for (const ref of [index.latest, index.previous]) {
+      if (!ref) continue;
+      const file2 = await get(ref.manifest);
+      if (!file2) throw new Error(`${ref.manifest} is missing`);
+      found.set(`${contentDir}/${ref.manifest}`, file2);
+    }
+    return found.set(`${contentDir}/index.json`, text).set(`${contentDir}/index.json.sig`, sig);
+  } catch {
+    if (change) throw new Error("the pack online could not be read where it was before: publish again in a few minutes");
+    return /* @__PURE__ */ new Map();
+  }
+}
+async function onlineManifest(contentDir, read, files, ref) {
+  const plain = await manifestOf(contentDir, read, files, ref.manifest).catch(() => null);
+  if (!plain || sha5123(plain) !== ref.sha512) throw new PackError(`mod pack: ${ref.manifest} is missing or changed`);
+  return partOf(ClientManifestSchema, JSON.parse(new TextDecoder().decode(plain)));
+}
+function refuseOtherProjects(before, next) {
+  const other = [...new Set(before.flatMap((b) => changedProjects(b, next).map((m) => m.name)))];
+  if (other.length) throw new PackError(`mod pack: ${other.join(", ")}: another Modrinth project than the mod of that name online`);
+}
+function refuseAhead(index, base) {
+  if (index && base.sequence > index.sequence) throw new PackError(`mod pack: the change says it starts from the pack number ${base.sequence}, the one online is ${index.sequence}. Make the change again from it.`);
 }
 async function sealManifest(bytes) {
   const k = crypto.getRandomValues(new Uint8Array(32));
@@ -20349,9 +20452,9 @@ async function manifestOf(contentDir, read, files, logical) {
   }
   return read(`${contentDir}/${logical}`);
 }
-async function buildPack(job, contentDir, key, read, now) {
+async function buildPack(job, contentDir, key, read, now, first = null) {
   const keys = job.seal?.pack;
-  const repo = await readIndex(contentDir, read, keys?.current ?? null);
+  const repo = await readIndex(contentDir, read, key, keys?.current ?? null);
   const out = [];
   const files = {};
   const carry = async (ref) => {
@@ -20363,7 +20466,7 @@ async function buildPack(job, contentDir, key, read, now) {
     files[ref.manifest] = m.entry;
   };
   if (job.pack && job.early) throw new PackError("mod pack: one change at a time");
-  if (job.early) return buildEarly(job.early, contentDir, key, repo, now, keys?.next ?? null, carry, out, files);
+  if (job.early) return buildEarly(job.early, contentDir, key, read, repo, now, keys?.next ?? null, carry, out, files);
   if (!job.pack) {
     if (!repo || repo.sealed || !keys?.next) return { writes: [], packSealed: false };
     await carry(repo.index.latest);
@@ -20372,17 +20475,15 @@ async function buildPack(job, contentDir, key, read, now) {
     out.push({ path: `${contentDir}/index.bin`, bytes: await sealDocument(repo.text, key, keys.next, files, repo.sig) });
     return { writes: out, packSealed: true };
   }
-  let manifest;
-  try {
-    manifest = ClientManifestSchema.parse(job.pack.manifest);
-  } catch (err) {
-    throw new PackError(`mod pack: ${errorText(err)}`);
-  }
-  const base = PackBaseSchema.parse(job.pack.basedOn);
+  const manifest = partOf(ClientManifestSchema, job.pack.manifest);
+  const base = partOf(PackBaseSchema, job.pack.basedOn);
+  refuseNoPack(repo, manifest, base, first);
   const bytes = Buffer.from(manifestBytesText(manifest));
   const index = repo?.index ?? null;
   if (index && index.latest.sha512 === sha5123(bytes)) return { writes: [], packSealed: false };
   if (index && index.latest.sha512 !== base.sha512) throw new PackError(`mod pack: the online pack changed meanwhile (now ${index.latest.clientVersion}). Make the change again from it.`);
+  refuseAhead(index, base);
+  if (index) refuseOtherProjects([await onlineManifest(contentDir, read, repo.files, index.latest)], manifest);
   const refusal = latestRefusal(index, { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, sha512: sha5123(bytes) });
   if (refusal) throw new PackError(`mod pack: ${refusal}`);
   if (!keys?.next) throw new Error("no key to seal the pack index");
@@ -20396,7 +20497,7 @@ async function buildPack(job, contentDir, key, read, now) {
     files[rel] = m.entry;
   }
   const latest = { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, manifest: rel, sha512: sha5123(bytes), size: bytes.length };
-  const next = ContentIndexSchema.parse(indexForLatest(index, latest, { previousCanJoin: job.pack.previousCanJoin, sequence: Math.max(index?.sequence ?? 0, base.sequence) + 1, updatedAt: now.toISOString() }));
+  const next = ContentIndexSchema.parse(indexForLatest(index, latest, { previousCanJoin: job.pack.previousCanJoin, sequence: (index?.sequence ?? base.sequence) + 1, updatedAt: now.toISOString() }));
   if (next.previous) await carry(next.previous);
   if (next.early) await carry(next.early);
   out.push({ path: `${contentDir}/index.bin`, bytes: await sealDocument(JSON.stringify(next, null, 2) + "\n", key, keys.next, files) });
@@ -20411,13 +20512,13 @@ async function writeConfigFiles(manifest, fileBytes, contentDir, out) {
     out.push({ path: `${contentDir}/clients/files/${at[1]}.bin`, bytes: file2 });
   }
 }
-async function buildEarly(job, contentDir, key, repo, now, nextKey, carry, out, files) {
+async function buildEarly(job, contentDir, key, read, repo, now, nextKey, carry, out, files) {
   if (job.action !== "publish" && job.action !== "stop") throw new PackError("mod pack: unknown early access action");
   const index = repo?.index;
   if (!index) throw new PackError("mod pack: there is no server's pack to try early next to");
-  const earlyBase = EarlyBaseSchema.parse(job.earlyBase);
+  const earlyBase = partOf(EarlyBaseSchema, job.earlyBase);
   const done = (writes, packSealed) => ({ writes, packSealed, earlyDone: job.proposalId });
-  const stamp = (base2) => ({ sequence: Math.max(index.sequence, base2?.sequence ?? 0) + 1, updatedAt: now.toISOString() });
+  const stamp = () => ({ sequence: index.sequence + 1, updatedAt: now.toISOString() });
   const staleEarly = () => new PackError("mod pack: the early access online changed meanwhile. Make the change again from it.");
   const publishIndex = async (next) => {
     if (!nextKey) throw new Error("no key to seal the pack index");
@@ -20430,17 +20531,15 @@ async function buildEarly(job, contentDir, key, repo, now, nextKey, carry, out, 
     if (!sameEarly(earlyBaseOf(index), earlyBase)) throw staleEarly();
     return publishIndex(indexWithoutEarly(index, stamp()));
   }
-  let manifest;
-  try {
-    manifest = ClientManifestSchema.parse(job.manifest);
-  } catch (err) {
-    throw new PackError(`mod pack: ${errorText(err)}`);
-  }
-  const base = PackBaseSchema.parse(job.basedOn);
+  const manifest = partOf(ClientManifestSchema, job.manifest);
+  const base = partOf(PackBaseSchema, job.basedOn);
   const bytes = Buffer.from(manifestBytesText(manifest));
   if (index.early?.sha512 === sha5123(bytes)) return done([], false);
   if (index.latest.sha512 !== base.sha512) throw new PackError(`mod pack: the online pack changed meanwhile (now ${index.latest.clientVersion}). Make the change again from it.`);
   if (!sameEarly(earlyBaseOf(index), earlyBase)) throw staleEarly();
+  refuseAhead(index, base);
+  const online = [index.latest, ...index.early ? [index.early] : []];
+  refuseOtherProjects(await Promise.all(online.map((ref) => onlineManifest(contentDir, read, repo.files, ref))), manifest);
   const refusal = earlyRefusal(index, manifest);
   if (refusal) throw new PackError(`mod pack: ${refusal}`);
   if (!nextKey) throw new Error("no key to seal the pack index");
@@ -20450,8 +20549,35 @@ async function buildEarly(job, contentDir, key, repo, now, nextKey, carry, out, 
   out.push({ path: `${contentDir}/${m.path}`, bytes: m.bytes });
   files[rel] = m.entry;
   const early = { clientVersion: manifest.clientVersion, minecraft: manifest.minecraft, manifest: rel, sha512: sha5123(bytes), size: bytes.length };
-  return publishIndex(indexForEarly(index, early, stamp(base)));
+  return publishIndex(indexForEarly(index, early, stamp()));
 }
+async function checkLabels(job, contentDir, key, read, versions, projects, first = null) {
+  const change = job.pack ?? (job.early?.action === "publish" ? job.early : null);
+  if (!change) return;
+  const repo = await readIndex(contentDir, read, key, job.seal?.pack?.current ?? null);
+  const manifest = partOf(ClientManifestSchema, change.manifest);
+  refuseNoPack(repo, manifest, change.basedOn, first);
+  const online = repo ? await Promise.all([repo.index.latest, ...repo.index.early ? [repo.index.early] : []].map((ref) => onlineManifest(contentDir, read, repo.files, ref))) : [];
+  const asIs = new Set(online.flatMap((m) => m.mods.map(labels)));
+  const named = new Set(online.flatMap((m) => m.mods.map(naming)));
+  const wrong = [];
+  for (const mod of manifest.mods) {
+    if (asIs.has(labels(mod))) continue;
+    if (!named.has(naming(mod))) {
+      const p = projects.find((x) => x.id === mod.source?.modrinth.projectId);
+      if (!p) wrong.push(`${mod.name}: its project is not on Modrinth`);
+      else if (mod.id !== p.slug || mod.name !== p.title.slice(0, 64)) wrong.push(`${mod.name}: Modrinth names it ${p.title.slice(0, 64)} (${p.slug})`);
+    }
+    const v = versions.find((x) => x.id === mod.source?.modrinth.versionId);
+    const file2 = v?.files.find((f) => f.hashes.sha512 === mod.file.sha512);
+    if (!v || !file2) continue;
+    if (mod.version !== v.version_number.slice(0, 64)) wrong.push(`${mod.name}: ${v.version_number.slice(0, 64)} on Modrinth, not ${mod.version}`);
+    if (mod.file.path !== `mods/${file2.filename}`) wrong.push(`${mod.name}: its file is ${file2.filename} on Modrinth, not ${mod.file.path}`);
+  }
+  if (wrong.length) throw new PackError(`mod pack: ${wrong.join(" \xB7 ")}`);
+}
+var naming = (m) => JSON.stringify([m.id, m.name, m.source?.modrinth.projectId]);
+var labels = (m) => JSON.stringify([m.id, m.name, m.version, m.file.path, m.file.sha512, m.source?.modrinth.projectId, m.source?.modrinth.versionId]);
 function checkOnModrinth(manifest, versions, accepted = []) {
   const m = ClientManifestSchema.parse(manifest);
   const wrong = [];
@@ -20490,6 +20616,19 @@ function walk(root, dir) {
     return statSync(full).isDirectory() ? walk(root, full) : [relative(root, full).replace(/\\/g, "/")];
   });
 }
+async function fromModrinth(change) {
+  const manifest = ClientManifestSchema.parse(change.manifest);
+  const get = modrinthGetter("Kyoonit/Hemisphere-Launcher (Herald publisher)");
+  const sources = manifest.mods.flatMap((m) => m.source ? [m.source.modrinth] : []);
+  const all = async (what, ids) => {
+    const found = [];
+    for (let i = 0; i < ids.length; i += 50) found.push(...await get(`/${what}?ids=${encodeURIComponent(JSON.stringify(ids.slice(i, i + 50)))}`));
+    return found;
+  };
+  const versions = await all("versions", sources.map((s) => s.versionId));
+  checkOnModrinth(manifest, versions, change.accepted);
+  return { versions, projects: await all("projects", sources.map((s) => s.projectId)) };
+}
 async function main() {
   const { job, contentDir } = await call("/internal/next", {});
   if (!job) return console.log("Nothing to publish.");
@@ -20506,15 +20645,13 @@ async function main() {
       f.b64 = (await fetchFile(f.path)).toString("base64");
     }
     const change = job.pack ?? (job.early?.action === "publish" ? job.early : null);
+    let known = { versions: [], projects: [] };
     if (change) {
-      const manifest = ClientManifestSchema.parse(change.manifest);
-      const get = modrinthGetter("Kyoonit/Hemisphere-Launcher (Herald publisher)");
-      const ids = manifest.mods.flatMap((m) => m.source ? [m.source.modrinth.versionId] : []);
-      const versions = [];
-      for (let i = 0; i < ids.length; i += 50) versions.push(...await get(`/versions?ids=${encodeURIComponent(JSON.stringify(ids.slice(i, i + 50)))}`));
-      checkOnModrinth(manifest, versions, change.accepted);
+      known = await fromModrinth(change).catch((err) => {
+        throw asPackError(err);
+      });
       change.fileBytes = {};
-      for (const f of manifest.files) {
+      for (const f of ClientManifestSchema.parse(change.manifest).files) {
         try {
           change.fileBytes[f.sha512] = (await fetchFile(`pack/${f.sha512.slice(0, 64)}.bin`)).toString("base64");
         } catch {
@@ -20522,24 +20659,56 @@ async function main() {
         }
       }
     }
-    const legacy = /* @__PURE__ */ new Map();
-    if (job.schema === 2 && !existsSync(join(repo, contentDir, "index.bin")) && !existsSync(join(repo, contentDir, "index.json"))) {
-      try {
-        const get = async (p) => Buffer.from(await (await fetch(CONTENT_BASE + p, { signal: AbortSignal.timeout(3e4) })).arrayBuffer());
-        const text = await get("index.json");
-        const sig = await get("index.json.sig");
-        if (verify(null, text, createPublicKey(key), Buffer.from(sig.toString("utf8").trim(), "base64"))) {
-          const index = ContentIndexSchema.parse(JSON.parse(text.toString("utf8")));
-          legacy.set(`${contentDir}/index.json`, text).set(`${contentDir}/index.json.sig`, sig);
-          for (const ref of [index.latest, index.previous].filter((r) => r !== null)) legacy.set(`${contentDir}/${ref.manifest}`, await get(ref.manifest));
-        }
-      } catch {
-      }
+    let legacy = /* @__PURE__ */ new Map();
+    if (job.schema === 2 && !job.seal?.pack?.current && !existsSync(join(repo, contentDir, "index.bin")) && !existsSync(join(repo, contentDir, "index.json"))) {
+      const get = async (p) => {
+        const res = await fetch(CONTENT_BASE + p, { signal: AbortSignal.timeout(3e4) });
+        if (res.status === 404) return null;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return Buffer.from(await res.arrayBuffer());
+      };
+      legacy = await packBefore(contentDir, key, get, Boolean(change));
     }
+    const first = process.env.HERALD_FIRST_PACK ?? null;
     const read = (path) => existsSync(join(repo, path)) ? readFileSync(join(repo, path)) : legacy.get(path) ?? null;
     let release;
+    const home = process.env.GITHUB_REPOSITORY ? `https://raw.githubusercontent.com/${process.env.GITHUB_REPOSITORY}/${process.env.GITHUB_REF_NAME || "main"}/${contentDir}/` : null;
+    const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    const withGit = process.env.HERALD_NO_GIT !== "1";
+    let putBack = null;
+    const mend = async () => {
+      const inForce = job.seal?.pack?.current ?? null;
+      const index = `${contentDir}/index.bin`;
+      const damage = await readIndex(contentDir, read, key, inForce).then(() => null, (err) => err);
+      putBack = null;
+      if (damage && !(damage instanceof DamagedPack) || !withGit || !inForce || !/^[0-9a-f]{40}$/.test(job.lastCommit ?? "")) return;
+      const known2 = (path) => {
+        try {
+          return execFileSync("git", ["show", `${job.lastCommit}:${path}`], { cwd: repo, maxBuffer: 1 << 26, stdio: ["ignore", "pipe", "ignore"] });
+        } catch {
+          return null;
+        }
+      };
+      try {
+        git("fetch", "-q", "--depth", "1", "origin", job.lastCommit);
+        await readIndex(contentDir, known2, key, inForce);
+      } catch {
+        if (damage) throw damage;
+        return;
+      }
+      const last = known2(index);
+      if (!last) {
+        if (damage) throw damage;
+        return;
+      }
+      if (!damage && read(index)?.equals(last)) return;
+      git("checkout", "-q", job.lastCommit, "--", index, `${contentDir}/clients`);
+      putBack = damage ? damage.what : "is not the one Herald published last";
+    };
     const writeRelease = async () => {
-      release = await buildRelease(job, contentDir, key, /* @__PURE__ */ new Date(), read);
+      await mend();
+      await checkLabels(job, contentDir, key, read, known.versions, known.projects, first);
+      release = await buildRelease(job, contentDir, key, /* @__PURE__ */ new Date(), read, home, first);
       for (const f of release.writes) {
         mkdirSync(dirname(join(repo, f.path)), { recursive: true });
         writeFileSync(join(repo, f.path), f.bytes);
@@ -20548,13 +20717,13 @@ async function main() {
       return { add: release.writes.map((f) => f.path), remove };
     };
     let commit = "local";
-    if (process.env.HERALD_NO_GIT !== "1") {
-      const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    if (withGit) {
       git("config", "user.name", "Herald Publisher");
       git("config", "user.email", "herald-publisher@users.noreply.github.com");
       commit = await commitOnNewest(git, process.env.GITHUB_REF_NAME || "main", writeRelease);
     } else for (const p of (await writeRelease()).remove) execFileSync(process.platform === "win32" ? "cmd" : "rm", process.platform === "win32" ? ["/c", "del", join(repo, p)] : ["-f", join(repo, p)]);
-    await call("/internal/done", { id: job.id, commit, packSealed: release.packSealed, ...release.earlyDone ? { early: release.earlyDone } : {} });
+    const done = { id: job.id, commit, packSealed: release.packSealed, ...release.earlyDone ? { early: release.earlyDone } : {}, ...putBack ? { putBack } : {} };
+    await call("/internal/done", done).catch(() => new Promise((r) => setTimeout(r, 5e3)).then(() => call("/internal/done", done)));
     console.log("Published.");
   } catch (err) {
     console.error("Refused: the reason is shown in Herald.");
